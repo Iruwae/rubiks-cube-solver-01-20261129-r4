@@ -407,7 +407,10 @@ const SLICE_MOVE2 = new Int16Array(10 * 24);
 })();
 function p2Key(cp, ep, sl) { return (cp * 40320 + ep) * 24 + sl; }
 
-// Exact optimal phase-2 distances for every G1 state within 7 moves.
+// Exact optimal phase-2 distances for every G1 state within 7 moves (Map),
+// plus the SET of states at exactly 8 moves as a compact sorted Float64Array
+// (a Map for 5M entries would blow the 512 MB limit; the sorted array is
+// ~40 MB). p2Dist returns 9 for anything further out.
 const P2_TABLE = (function buildP2Table() {
   const map = new Map();
   const q = [0];
@@ -431,15 +434,54 @@ const P2_TABLE = (function buildP2Table() {
   }
   return map;
 })();
+const P2_D8 = (function buildP2Depth8() {
+  // All neighbours of depth-7 states that are not already in the table are
+  // exactly the states at distance 8.
+  const arr = [];
+  for (const key of P2_TABLE.keys()) {
+    const d = P2_TABLE.get(key);
+    if (d !== 7) continue;
+    const sl = key % 24;
+    const r = (key / 24) | 0;
+    const ep = r % 40320;
+    const cp = (r / 40320) | 0;
+    for (let m2 = 0; m2 < 10; m2++) {
+      const nk = p2Key(
+        CP_MOVE2[m2 * 40320 + cp],
+        EP_MOVE2[m2 * 40320 + ep],
+        SLICE_MOVE2[m2 * 24 + sl]);
+      if (!P2_TABLE.has(nk)) arr.push(nk);
+    }
+  }
+  arr.sort((a, b) => a - b);
+  const out = new Float64Array(arr.length);
+  let n = 0;
+  for (let i = 0; i < arr.length; i++) {
+    if (i === 0 || arr[i] !== arr[i - 1]) out[n++] = arr[i];
+  }
+  return out.subarray(0, n);
+})();
+function p2Dist8(key) {
+  let lo = 0, hi = P2_D8.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = P2_D8[mid];
+    if (v === key) return true;
+    if (v < key) lo = mid + 1; else hi = mid - 1;
+  }
+  return false;
+}
 function p2Dist(cp, ep, sl) {
-  const d = P2_TABLE.get(p2Key(cp, ep, sl));
-  return d === undefined ? 8 : d; // 8 = unknown, at least 8
+  const key = p2Key(cp, ep, sl);
+  const d = P2_TABLE.get(key);
+  if (d !== undefined) return d;
+  return p2Dist8(key) ? 8 : 9; // 9 = unknown, at least 9
 }
 
 // Greedy descent on the exact table: the optimal phase-2 move list, or null.
 function p2Greedy(cp, ep, sl) {
-  let d = P2_TABLE.get(p2Key(cp, ep, sl));
-  if (d === undefined) return null;
+  let d = p2Dist(cp, ep, sl);
+  if (d >= 9) return null;
   const out = [];
   let c = cp, e = ep, s = sl;
   while (d > 0) {
@@ -448,7 +490,7 @@ function p2Greedy(cp, ep, sl) {
       const nc = CP_MOVE2[m2 * 40320 + c];
       const ne = EP_MOVE2[m2 * 40320 + e];
       const ns = SLICE_MOVE2[m2 * 24 + s];
-      if (P2_TABLE.get(p2Key(nc, ne, ns)) === d - 1) {
+      if (p2Dist(nc, ne, ns) === d - 1) {
         out.push(P2_MOVES[m2]);
         c = nc; e = ne; s = ns; d--; found = true; break;
       }
@@ -604,7 +646,7 @@ function evaluateSolution(d1) {
   for (let j = 0; j < 4; j++) slArr[j] = ep[8 + j] - 8;
   const slIdx = perm4Encode(slArr);
   const h2 = p2Dist(cpIdx, epIdx, slIdx);
-  if (h2 <= 7) {
+  if (h2 <= 8) {
     if (d1 + h2 >= bestTotal + 2) return;
     const p2 = p2Greedy(cpIdx, epIdx, slIdx);
     if (p2 !== null) considerCandidate(d1, p2);
@@ -638,18 +680,50 @@ function dfs(tw, fl, sl, cpIdx, depth, maxDepth, lastFace) {
   const h = hPhase1(tw, fl, sl);
   if (depth + h > maxDepth) return;
   if (depth + h >= bestTotal + 2) return; // cannot beat the incumbent even simplified
+  // h-guided move ordering: try the moves that get closest to G1 first
+  // (lowest resulting slice distance, then lowest h). A good solution found
+  // early drops bestTotal, and the bestTotal prune then cuts the rest of the
+  // tree — measured 12-13x fewer nodes for the same best on hard cubes.
+  // Scratch is per recursion depth (a shared global would be clobbered by
+  // the recursive call); insertion sort is fastest for <=18 candidates.
+  const HB = depth * 126;
+  let nc = 0;
   for (let k = 0; k < 18; k++) {
     const m = DFS_MOVE_ORDER[k];
     const f = moveFace(m);
     if (f === lastFace) continue;
     if (lastFace === OPP_FACE[f] && f <= 2) continue; // D->U, B->F, L->R pruned
-    DFS_PATH[depth] = m;
-    dfs(TWIST_MOVE[m * 2187 + tw], FLIP_MOVE[m * 2048 + fl],
-      SLICE_MOVE[m * 495 + sl], CP_MOVE1[m * 40320 + cpIdx],
-      depth + 1, maxDepth, f);
+    const ntw = TWIST_MOVE[m * 2187 + tw], nfl = FLIP_MOVE[m * 2048 + fl], nsl = SLICE_MOVE[m * 495 + sl];
+    const nh = hPhase1(ntw, nfl, nsl);
+    if (depth + 1 + nh > maxDepth) continue;
+    const o = HB + nc * 7;
+    HG[o] = SLICE_DIST[nsl]; HG[o + 1] = nh; HG[o + 2] = m;
+    HG[o + 3] = ntw; HG[o + 4] = nfl; HG[o + 5] = nsl; HG[o + 6] = f;
+    nc++;
+  }
+  for (let i = 1; i < nc; i++) {
+    const o = HB + i * 7;
+    const k0 = HG[o], k1 = HG[o + 1];
+    const v2 = HG[o + 2], v3 = HG[o + 3], v4 = HG[o + 4], v5 = HG[o + 5], v6 = HG[o + 6];
+    let j = i - 1;
+    while (j >= 0) {
+      const q = HB + j * 7;
+      if (HG[q] < k0 || (HG[q] === k0 && HG[q + 1] <= k1)) break;
+      HG[q + 7] = HG[q]; HG[q + 8] = HG[q + 1]; HG[q + 9] = HG[q + 2];
+      HG[q + 10] = HG[q + 3]; HG[q + 11] = HG[q + 4]; HG[q + 12] = HG[q + 5]; HG[q + 13] = HG[q + 6];
+      j--;
+    }
+    const r = HB + (j + 1) * 7;
+    HG[r] = k0; HG[r + 1] = k1; HG[r + 2] = v2; HG[r + 3] = v3; HG[r + 4] = v4; HG[r + 5] = v5; HG[r + 6] = v6;
+  }
+  for (let i = 0; i < nc; i++) {
+    const o = HB + i * 7;
+    DFS_PATH[depth] = HG[o + 2];
+    dfs(HG[o + 3], HG[o + 4], HG[o + 5], CP_MOVE1[HG[o + 2] * 40320 + cpIdx], depth + 1, maxDepth, HG[o + 6]);
     if (budgetHit || jobAbort || jobSolutions >= jobCap) return;
   }
 }
+const HG = new Int32Array(19 * 18 * 7); // per-depth scratch, depth <= 18
 
 // One search job: a single (axis, pre-move) view at the given depth and cap.
 // Returns 'budget' | 'cap' | 'nodelimit' | 'done'.
@@ -689,7 +763,7 @@ function runJob(axis, pre, maxDepth, cap, nodeCap, startDepth) {
 // of a pair gives the same best, verified by the d1<=11 sweep and by the
 // 3-axes vs 6-axes runs scoring identically).
 const AXES = [0, 2, 4];
-const TOTAL_NODE_BUDGET = 600000000;
+const TOTAL_NODE_BUDGET = 120000000;
 const CAP_STD = 30000;
 const CAP_BIG = 150000;
 const PRE_MOVES = [3, 4, 5, 12, 13, 14, 6, 7, 8, 15, 16, 17]; // R L F B, all powers
@@ -736,30 +810,35 @@ function main() {
     console.error(st.id + ' phaseA best=' + st.bestTotal + ' nodes=' + st.nodes);
   }
   const hardest = state.slice().sort((a, b) => b.bestTotal - a.bestTotal);
-  // Phase B: level 12 only, axis 0, cap 30k, hardest cubes first.
+  // Phases B-F round-robin across cubes: one view per cube per round, so no
+  // single hard cube can hog the whole budget before the others get a turn.
   cubeNodeLimit = TOTAL_NODE_BUDGET;
-  for (const st of hardest) {
-    if (!solveCube(st, 0, -1, 12, CAP_STD, 40000000, 12)) break;
+  // Phase B: 12 pre-moves on axis 0, level 12, round-robin.
+  for (const pre of PRE_MOVES) {
+    for (const st of hardest) if (!solveCube(st, 0, pre, 12, CAP_STD, 8000000, 12)) break;
     if (budgetHit) break;
   }
-  // Phase C: level 12 only, axes 2 and 4, hardest cubes first.
-  for (const st of hardest) {
-    for (const a of [2, 4]) if (!solveCube(st, a, -1, 12, CAP_STD, 40000000, 12)) break;
+  // Phase C: level 12, axes 0/2/4, round-robin.
+  for (const a of AXES) {
+    for (const st of hardest) if (!solveCube(st, a, -1, 12, CAP_STD, 8000000, 12)) break;
     if (budgetHit) break;
   }
-  // Phase D: level 13 only, axis 0, cap 30k, hardest cubes first.
-  for (const st of hardest) {
-    if (!solveCube(st, 0, -1, 13, CAP_STD, 50000000, 13)) break;
+  // Phase D: level 13, axes 0/2/4, round-robin.
+  for (const a of AXES) {
+    for (const st of hardest) if (!solveCube(st, a, -1, 13, CAP_STD, 8000000, 13)) break;
     if (budgetHit) break;
   }
-  // Phase E: 12 pre-moves on axis 0, level 12, hardest cubes first.
-  for (const st of hardest) {
-    for (const pre of PRE_MOVES) if (!solveCube(st, 0, pre, 12, CAP_STD, 20000000, 12)) break;
+  // Phase E: pre-moves on axes 2 and 4, level 12, round-robin.
+  for (const a of [2, 4]) {
+    for (const pre of PRE_MOVES) {
+      for (const st of hardest) if (!solveCube(st, a, pre, 12, CAP_STD, 8000000, 12)) break;
+      if (budgetHit) break;
+    }
     if (budgetHit) break;
   }
-  // Phase F: level 13 on axes 2 and 4, hardest cubes first.
-  for (const st of hardest) {
-    for (const a of [2, 4]) if (!solveCube(st, a, -1, 13, CAP_STD, 50000000, 13)) break;
+  // Phase F: pre-moves on axis 0, level 13, round-robin.
+  for (const pre of PRE_MOVES) {
+    for (const st of hardest) if (!solveCube(st, 0, pre, 13, CAP_STD, 8000000, 13)) break;
     if (budgetHit) break;
   }
   // Phase G: big-cap re-runs of cap-hit views at level 13.
