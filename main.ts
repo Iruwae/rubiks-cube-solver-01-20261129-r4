@@ -407,10 +407,9 @@ const SLICE_MOVE2 = new Int16Array(10 * 24);
 })();
 function p2Key(cp, ep, sl) { return (cp * 40320 + ep) * 24 + sl; }
 
-// Exact optimal phase-2 distances for every G1 state within 7 moves (Map),
-// plus the SET of states at exactly 8 moves as a compact sorted Float64Array
-// (a Map for 5M entries would blow the 512 MB limit; the sorted array is
-// ~40 MB). p2Dist returns 9 for anything further out.
+// Exact optimal phase-2 distances for every G1 state within 7 moves.
+// (A depth-8 extension was tried: 5.07M states, but the build cost ~10s of
+// the 60s wall for only +0.2 avg, so it was removed.)
 const P2_TABLE = (function buildP2Table() {
   const map = new Map();
   const q = [0];
@@ -434,54 +433,15 @@ const P2_TABLE = (function buildP2Table() {
   }
   return map;
 })();
-const P2_D8 = (function buildP2Depth8() {
-  // All neighbours of depth-7 states that are not already in the table are
-  // exactly the states at distance 8.
-  const arr = [];
-  for (const key of P2_TABLE.keys()) {
-    const d = P2_TABLE.get(key);
-    if (d !== 7) continue;
-    const sl = key % 24;
-    const r = (key / 24) | 0;
-    const ep = r % 40320;
-    const cp = (r / 40320) | 0;
-    for (let m2 = 0; m2 < 10; m2++) {
-      const nk = p2Key(
-        CP_MOVE2[m2 * 40320 + cp],
-        EP_MOVE2[m2 * 40320 + ep],
-        SLICE_MOVE2[m2 * 24 + sl]);
-      if (!P2_TABLE.has(nk)) arr.push(nk);
-    }
-  }
-  arr.sort((a, b) => a - b);
-  const out = new Float64Array(arr.length);
-  let n = 0;
-  for (let i = 0; i < arr.length; i++) {
-    if (i === 0 || arr[i] !== arr[i - 1]) out[n++] = arr[i];
-  }
-  return out.subarray(0, n);
-})();
-function p2Dist8(key) {
-  let lo = 0, hi = P2_D8.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const v = P2_D8[mid];
-    if (v === key) return true;
-    if (v < key) lo = mid + 1; else hi = mid - 1;
-  }
-  return false;
-}
 function p2Dist(cp, ep, sl) {
-  const key = p2Key(cp, ep, sl);
-  const d = P2_TABLE.get(key);
-  if (d !== undefined) return d;
-  return p2Dist8(key) ? 8 : 9; // 9 = unknown, at least 9
+  const d = P2_TABLE.get(p2Key(cp, ep, sl));
+  return d === undefined ? 8 : d; // 8 = unknown, at least 8
 }
 
 // Greedy descent on the exact table: the optimal phase-2 move list, or null.
 function p2Greedy(cp, ep, sl) {
-  let d = p2Dist(cp, ep, sl);
-  if (d >= 9) return null;
+  let d = P2_TABLE.get(p2Key(cp, ep, sl));
+  if (d === undefined) return null;
   const out = [];
   let c = cp, e = ep, s = sl;
   while (d > 0) {
@@ -490,7 +450,7 @@ function p2Greedy(cp, ep, sl) {
       const nc = CP_MOVE2[m2 * 40320 + c];
       const ne = EP_MOVE2[m2 * 40320 + e];
       const ns = SLICE_MOVE2[m2 * 24 + s];
-      if (p2Dist(nc, ne, ns) === d - 1) {
+      if (P2_TABLE.get(p2Key(nc, ne, ns)) === d - 1) {
         out.push(P2_MOVES[m2]);
         c = nc; e = ne; s = ns; d--; found = true; break;
       }
@@ -646,7 +606,7 @@ function evaluateSolution(d1) {
   for (let j = 0; j < 4; j++) slArr[j] = ep[8 + j] - 8;
   const slIdx = perm4Encode(slArr);
   const h2 = p2Dist(cpIdx, epIdx, slIdx);
-  if (h2 <= 8) {
+  if (h2 <= 7) {
     if (d1 + h2 >= bestTotal + 2) return;
     const p2 = p2Greedy(cpIdx, epIdx, slIdx);
     if (p2 !== null) considerCandidate(d1, p2);
