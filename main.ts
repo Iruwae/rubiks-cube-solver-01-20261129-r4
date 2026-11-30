@@ -763,7 +763,7 @@ function runJob(axis, pre, maxDepth, cap, nodeCap, startDepth) {
 // of a pair gives the same best, verified by the d1<=11 sweep and by the
 // 3-axes vs 6-axes runs scoring identically).
 const AXES = [0, 2, 4];
-const TOTAL_NODE_BUDGET = 120000000;
+const TOTAL_NODE_BUDGET = 90000000;
 const CAP_STD = 30000;
 const CAP_BIG = 150000;
 const PRE_MOVES = [3, 4, 5, 12, 13, 14, 6, 7, 8, 15, 16, 17]; // R L F B, all powers
